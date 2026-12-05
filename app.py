@@ -24,10 +24,10 @@ def identify(s):
   else: continue
   if re.fullmatch('[A-Za-z0-9_-]{11}',v):return v
 
-async def probe(p):
+async def probe(p,audio=False):
  proc=await a.create_subprocess_exec('ffprobe','-v','error','-show_streams','-show_format','-of','json',str(p),stdout=-1)
  d=json.loads((await proc.communicate())[0])
- v=next(x for x in d['streams'] if x['codec_type']=='video' and not x['disposition']['attached_pic'])
+ v={'width':0,'height':0} if audio else next(x for x in d['streams'] if x['codec_type']=='video' and not x['disposition']['attached_pic'])
  next(x for x in d['streams'] if x['codec_type']=='audio')
  return float(d['format']['duration']),min(v['width'],v['height']),d['format'].get('tags',{}).get('title',p.stem)
 
@@ -78,16 +78,16 @@ async def run(c,m,v,q):
   async with gate:
    p=root/(v+'.mp4')
    if not p.is_file():
-    if not permitted(v):raise source.Unavailable()
+    if not await authorized(v):raise source.Unavailable()
     stamp=0
     async def downloading(n):
      nonlocal stamp
      if time.monotonic()-stamp>=3:
       stamp=time.monotonic()
       await edit(c,m,f'Загрузка дорожки · {n}%',stop)
-    await edit(c,m,'Получаю видео с YouTube…',stop)
-    p=await source.fetch(v,folder,downloading)
-   d,n,_=await probe(p)
+    await edit(c,m,'Получаю дорожки с YouTube…',stop)
+    p=await source.fetch(v,folder,downloading,q)
+   d,n,_=await probe(p,q.startswith("a"))
    if q not in options(n):raise ValueError()
    await progress(0)
    out=await convert(p,q,folder,d,progress)
@@ -113,6 +113,40 @@ async def run(c,m,v,q):
 
 def permitted(v):
  return v in os.getenv('AUTHORIZED_YOUTUBE_IDS','').split(',') or (root/(v+'.permission')).is_file()
+
+def digest(value):
+ return hmac.digest(os.environ['BOT_TOKEN'].encode(),value.encode(),'sha256').hex()[:32]
+
+def ledger(ids):
+ body='🔐 Сохранённые разрешения FREE DOWNLOADER ULTRA. Не открепляйте для сохранения после перезапуска.\n'+' '.join(sorted(ids))
+ return body+'\n'+digest('ledger:'+body)
+
+async def saved():
+ owner=os.environ['OWNER_ID']
+ pin=(await tg('getChat',chat_id=owner)).get('pinned_message')
+ if not pin:return None,set()
+ body,_,sig=pin.get('text','').rpartition('\n')
+ if not hmac.compare_digest(sig.encode(),digest('ledger:'+body).encode()):raise ValueError()
+ return pin['message_id'],set(body.split('\n')[-1].split())
+
+async def authorized(v):
+ if permitted(v):return True
+ try:return digest('id:'+v) in (await saved())[1]
+ except Exception:return False
+
+async def remember(v,add):
+ owner=os.environ['OWNER_ID']
+ mid,ids=await saved()
+ key=digest('id:'+v)
+ if (key in ids)==add:return
+ if add:ids.add(key)
+ else:ids.discard(key)
+ text=ledger(ids)
+ if len(text)>4000:raise ValueError()
+ if mid:await tg('editMessageText',chat_id=owner,message_id=mid,text=text)
+ else:
+  msg=await tg('sendMessage',chat_id=owner,text=text)
+  await tg('pinChatMessage',chat_id=owner,message_id=msg['message_id'],disable_notification='true')
 
 async def handle(u):
  cb=u.get('callback_query')
@@ -146,6 +180,15 @@ async def handle(u):
  if cb:
   v,q=s.split(':')
   if not re.fullmatch('[A-Za-z0-9_-]{11}',v):return
+  if q in ('permit','remember'):
+   if str(c)!=os.environ.get('OWNER_ID'):return
+   (root/(v+'.permission')).touch()
+   await edit(c,msg['message_id'],'Разрешение подтверждено для https://youtu.be/'+v)
+   if q=='remember':
+    try:await remember(v,True)
+    except Exception:await say('Подтверждение сохранено только на сервере. Проверьте закрепление в чате или размер списка.')
+   cb=None
+   s='https://youtu.be/'+v
  elif s.startswith('/start yt_') and re.fullmatch('[A-Za-z0-9_-]{11}',s[10:]):v=s[10:]
  else:v=identify(s)
  if not v:return await say('Пришлите ссылку YouTube или Shorts. Для прямой загрузки нужны разрешения платформы и правообладателя. Отмена /cancel')
@@ -154,16 +197,18 @@ async def handle(u):
   if s.startswith('/confirm_rights '):marker.touch()
   if s.startswith('/revoke '):
    marker.unlink(missing_ok=True)
-   return await say('Локальное подтверждение удалено.')
+   try:await remember(v,False)
+   except Exception:return await say('Локальная запись удалена. Не удалось проверить закреплённый список. Удалите старое служебное закрепление, если оно есть.')
+   return await say('Запись удалена. Если ID задан в настройках сервера, удалите его и там.')
  p=root/(v+'.mp4')
  if p.is_file():
   try:d,n,title=await probe(p)
   except Exception:return await say('Нужен исправный файл с видео и звуком.')
- elif permitted(v):
+ elif await authorized(v):
   try:d,n,title=await source.info(v)
   except Exception:return await say('Не удалось получить доступные дорожки с YouTube. Если это ваш ролик, отправьте MP4 со ссылкой в подписи.')
  elif str(c)==os.environ.get('OWNER_ID'):
-  return await say('Для скачивания и выдачи файла нужны разрешения YouTube и правообладателя. Если оба разрешения уже есть, подтвердите их для этого видео командой ниже. Публичный доступ сам по себе разрешения не даёт. Можно также прислать разрешённый MP4 со ссылкой в подписи.\n\n/confirm_rights https://youtu.be/'+v)
+  return await say('https://youtu.be/'+v+'\nПодтвердите, только если YouTube и правообладатель уже разрешили загрузку и передачу файла. Для сохранения после перезапуска бот закрепит в личном чате список кодов роликов. Отзыв — /revoke и ссылка.',reply_markup=keys([[('✅ Подтверждаю и сохраняю в закреплении',v+':remember')],[('Подтверждаю до перезапуска',v+':permit')]]))
  else:return await say('Для этого видео владелец бота ещё не подтвердил права на скачивание.')
  if cb:
   if q in ('v','a'):

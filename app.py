@@ -35,12 +35,23 @@ def options(n):
  return dict([('v'+str(h),label) for h,label in zip([480,720,1080,1440,2160],['480p','720p HD','1080p Full HD','1440p 2K','2160p 4K']) if h<=n]+[('vmax','⭐ Максимум'),*[(f'a{k}',f'MP3 · {k} кбит/с') for k in (128,192,256,320)],('am','M4A'),('ao','Оригинальная дорожка')])
 
 async def convert(p,q,folder,duration,report):
+ proc=await a.create_subprocess_exec('ffprobe','-v','error','-show_streams','-of','json',str(p),stdout=-1)
+ streams=json.loads((await proc.communicate())[0])['streams']
+ audio=next(x for x in streams if x['codec_type']=='audio')
+ aac=audio['codec_name']=='aac'
+
  if q.startswith('v'):
   ext='mp4'
   scale='scale=trunc(iw/2)*2:trunc(ih/2)*2' if q=='vmax' else f"scale='if(gt(iw,ih),-2,{q[1:]})':'if(gt(iw,ih),{q[1:]},-2)'"
   args=['-map','0:V:0','-map','0:a:0','-vf',scale,'-c:v','libx264','-threads','2','-preset','veryfast','-crf','19','-pix_fmt','yuv420p','-c:a','aac','-b:a','192k','-movflags','+faststart']
+  video=next(x for x in streams if x['codec_type']=='video' and not x['disposition']['attached_pic'])
+  same=q=='vmax' or min(video['width'],video['height'])==int(q[1:])
+  if same and video['codec_name']=='h264' and video.get('pix_fmt')=='yuv420p':
+   args=args[:4]+['-c:v','copy']+args[args.index('-c:a'):]
+  if aac:args=args[:args.index('-c:a')]+['-c:a','copy','-movflags','+faststart']
  else:
   ext,codec=('mka',['copy']) if q=='ao' else ('m4a',['aac','-b:a','256k']) if q=='am' else ('mp3',['libmp3lame','-b:a',q[1:]+'k'])
+  if q=='am' and aac:codec=['copy']
   args=['-map','0:a:0','-c:a',*codec]
  out=folder/(p.stem+'-'+q+'.'+ext)
  proc=await a.create_subprocess_exec('ffmpeg','-nostdin','-loglevel','error','-progress','pipe:1','-i',str(p),*args,'-map_metadata','-1',str(out),stdout=-1)
@@ -63,6 +74,7 @@ def keys(rows):
  return json.dumps({'inline_keyboard':[[{'text':t,'callback_data':v} for t,v in row] for row in rows]})
 async def edit(c,m,t,k='{}'):
  with suppress(Exception):await tg('editMessageText',chat_id=c,message_id=m,text=t,reply_markup=k)
+sent_files={}
 async def run(c,m,v,q):
  folder=Path(tempfile.mkdtemp(dir=cache))
  keep=False
@@ -77,8 +89,19 @@ async def run(c,m,v,q):
   await edit(c,m,'В очереди',stop)
   async with gate:
    p=root/(v+'.mp4')
-   if not p.is_file():
-    if not await authorized(v):raise source.Unavailable()
+   local=p.is_file()
+   if not local and not await authorized(v):raise source.Unavailable()
+   key=(c,v,q,p.stat().st_mtime_ns if local else None)
+   if key in sent_files:
+    until,kind,fid=sent_files.pop(key)
+    if until>time.monotonic():
+     try:await tg('send'+kind,chat_id=c,**{kind.lower():fid})
+     except Exception:pass
+     else:
+      sent_files[key]=(until,kind,fid)
+      await edit(c,m,'✅ Готово')
+      return
+   if not local:
     stamp=0
     async def downloading(n):
      nonlocal stamp
@@ -87,14 +110,27 @@ async def run(c,m,v,q):
       await edit(c,m,f'Загрузка дорожки · {n}%',stop)
     await edit(c,m,'Получаю дорожки с YouTube…',stop)
     p=await source.fetch(v,folder,downloading,q)
-   d,n,_=await probe(p,q.startswith("a"))
+   d,n,title=await probe(p,q.startswith("a"))
+   if not local:title=source.metadata.get(v,(0,(0,0,v)))[1][2]
    if q not in options(n):raise ValueError()
    await progress(0)
    out=await convert(p,q,folder,d,progress)
    await edit(c,m,'Обработка 100% · Отправляю…',stop)
    if out.stat().st_size<49000000:
     kind={'mp4':'Video','mp3':'Audio','m4a':'Audio'}.get(out.suffix[1:],'Document')
-    with out.open('rb') as f:await tg('send'+kind,files={kind.lower():(out.name,f)},chat_id=c)
+    filename=(re.sub(r'[^\w .()-]','',title).strip()[:75] or v)+out.suffix
+    extra={'supports_streaming':'true'} if kind=='Video' else {'title':title[:120]} if kind=='Audio' else {}
+    with out.open('rb') as f:
+     try:result=await tg('send'+kind,files={kind.lower():(filename,f)},chat_id=c,**extra)
+     except httpx.HTTPStatusError as exc:
+      if exc.response.status_code!=400 or kind=='Document':raise
+      f.seek(0)
+      kind='Document'
+      result=await tg('sendDocument',files={'document':(filename,f)},chat_id=c)
+    fid=result.get(kind.lower(),{}).get('file_id')
+    if fid:
+     if len(sent_files)>=128:sent_files.pop(next(iter(sent_files)))
+     sent_files[key]=(time.monotonic()+3600,kind,fid)
     await edit(c,m,'✅ Готово')
    else:
     token=secrets.token_urlsafe(32)
@@ -154,7 +190,8 @@ async def handle(u):
  if msg.get('chat',{}).get('type')!='private':return
  c=msg['chat']['id']
  async def say(t,**kw):return await tg('sendMessage',chat_id=c,text=t,**kw)
- if cb:await tg('answerCallbackQuery',callback_query_id=cb['id'])
+ if cb:
+  with suppress(Exception):await tg('answerCallbackQuery',callback_query_id=cb['id'])
  if str(c) not in allowed.split(','):return await say(f'Нет доступа. Ваш Telegram ID {c}')
  s=cb['data'] if cb else msg.get('text','')
  if s in ('stop','/cancel'):
@@ -205,6 +242,7 @@ async def handle(u):
   try:d,n,title=await probe(p)
   except Exception:return await say('Нужен исправный файл с видео и звуком.')
  elif await authorized(v):
+  if not cb:await say('Получаю название и доступное качество…')
   try:d,n,title=await source.info(v)
   except Exception:return await say('Не удалось получить доступные дорожки с YouTube. Если это ваш ролик, отправьте MP4 со ссылкой в подписи.')
  elif str(c)==os.environ.get('OWNER_ID'):
@@ -218,10 +256,12 @@ async def handle(u):
    jobs[c]=a.create_task(run(c,m['message_id'],v,q))
   return
  url='https://www.youtube.com/watch?v='+v
- with suppress(Exception):title=(await client.get('https://www.youtube.com/oembed',params={'url':url,'format':'json'},timeout=5)).json()['title']
+ if p.is_file():
+  with suppress(Exception):title=(await client.get('https://www.youtube.com/oembed',params={'url':url,'format':'json'},timeout=5)).json()['title']
  caption=f'🎞 {title[:350]}\n⏱ {int(d)//60}:{int(d)%60:02} · {n}p'
- with suppress(Exception):await tg('sendPhoto',chat_id=c,photo=f'https://i.ytimg.com/vi/{v}/hqdefault.jpg')
- await say(caption,reply_markup=keys([[('🎬 Скачать видео',v+':v')],[('🎵 Скачать аудио',v+':a')]]))
+ keyboard=keys([[('🎬 Скачать видео',v+':v')],[('🎵 Скачать аудио',v+':a')]])
+ try:await tg('sendPhoto',chat_id=c,photo=f'https://i.ytimg.com/vi/{v}/hqdefault.jpg',caption=caption,reply_markup=keyboard)
+ except Exception:await say(caption,reply_markup=keyboard)
 
 def expire():
  for k,(end,p) in list(links.items()):
@@ -270,7 +310,7 @@ async def life(app):
 app=FastAPI(lifespan=life,docs_url=None,redoc_url=None,openapi_url=None)
 @app.get('/')
 @app.get('/health')
-def health():return {'ok':True,'bot':bot,'version':'ultra-webhook'}
+def health():return {'ok':True,'bot':bot,'version':'ultra-fast-2'}
 @app.get('/shortcut')
 def shortcut(url:str):
  v=identify(url)

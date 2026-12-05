@@ -37,13 +37,20 @@ async def info(v):
  if not sizes:raise Unavailable()
  return float(d['duration']),max(sizes),d['title']
 
-async def fetch(v,folder,report):
+async def fetch(v,folder,report,q="vmax"):
  try:
   await info(v)
-  await invoke(v,['--no-simulate','--newline','--progress','--no-color','--progress-template','download:P:%(progress._percent_str)s',
-    '-f','bv[protocol=https]+ba[protocol=https]/b[protocol=https]','--merge-output-format','mkv',
+  audio=q.startswith('a')
+  fmt='ba[protocol=https]/b[protocol=https]' if audio else 'bv[protocol=https]+ba[protocol=https]/b[protocol=https]'
+  if not audio and q!='vmax':
+   size=q[1:]
+   limit=f'[width>={size}][height>={size}]'
+   fmt=f'bv[protocol=https]{limit}+ba[protocol=https]/b[protocol=https]{limit}'
+  sort=[] if audio or q=='vmax' else ['-S','res:'+q[1:]]
+  await invoke(v,[*sort,'--no-simulate','--newline','--progress','--no-color','--progress-template','download:P:%(progress._percent_str)s',
+    '-f',fmt,'--merge-output-format','mkv',
     '--max-filesize','1200M','-o',str(folder/'source.%(ext)s')],report,1800)
-  files=[p for p in folder.glob('source.*') if p.suffix in ('.mp4','.webm','.mkv','.mov','.m4v')]
+  files=[p for p in folder.glob('source.*') if p.suffix in ('.m4a','.opus','.ogg','.mp4','.webm','.mkv','.mov','.m4v')]
   if len(files)!=1:raise Unavailable()
   return files[0]
  except Exception as e:raise Unavailable() from e

@@ -28,3 +28,35 @@ async def test():
   assert not sub.exists() and not b.links
  print('OK')
 asyncio.run(test())
+
+async def extra():
+ import os
+ with tempfile.TemporaryDirectory() as t:
+  folder=Path(t)
+  p=folder/'audio.m4a'
+  subprocess.run(['ffmpeg','-loglevel','error','-f','lavfi','-i','sine','-t','1',str(p)],check=True)
+  d,_,_=await b.probe(p,True)
+  async def report(n):pass
+  for q in ('a128','a192','a256','a320','am','ao'):
+   out=await b.convert(p,q,folder,d,report)
+   assert (await b.probe(out,True))[0]>0
+  os.environ.update(BOT_TOKEN='test',OWNER_ID='1',AUTHORIZED_YOUTUBE_IDS='')
+  b.root=folder
+  chat={}
+  async def tg(method,**kw):
+   if method=='getChat':return chat
+   if method=='sendMessage':chat['draft']=dict(message_id=1,text=kw['text']);return chat['draft']
+   if method=='pinChatMessage':chat['pinned_message']=chat.pop('draft')
+   if method=='editMessageText':chat['pinned_message']['text']=kw['text']
+  b.tg=tg
+  v='abcdefghijk'
+  await b.remember(v,True)
+  assert await b.authorized(v)
+  await b.remember(v,False)
+  assert not await b.authorized(v)
+  chat['pinned_message']['text']='other'
+  try:await b.remember(v,True)
+  except ValueError:pass
+  else:raise AssertionError()
+  assert chat['pinned_message']['text']=='other'
+asyncio.run(extra())

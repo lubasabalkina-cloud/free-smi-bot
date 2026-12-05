@@ -60,3 +60,23 @@ async def extra():
   else:raise AssertionError()
   assert chat['pinned_message']['text']=='other'
 asyncio.run(extra())
+
+async def delivery():
+ with tempfile.TemporaryDirectory() as t:
+  b.root=b.cache=Path(t)
+  v='abcdefghijk'
+  subprocess.run(['ffmpeg','-loglevel','error','-f','lavfi','-i','color=size=640x480','-f','lavfi','-i','sine','-t','1','-c:v','libx264','-pix_fmt','yuv420p','-c:a','aac',str(b.root/(v+'.mp4'))],check=True)
+  calls=[]
+  async def transport(method,**kw):
+   if method not in ('sendVideo','sendAudio'):return {}
+   k=method[4:].lower()
+   calls.append((k,'files' in kw))
+   if 'files' in kw:
+    path=kw['files'][k][1].name
+    streams=subprocess.check_output(['ffprobe','-v','error','-show_entries','stream=codec_type','-of','csv=p=0',path]).decode().split()
+    assert sorted(streams)==(['audio','video'] if k=='video' else ['audio'])
+   return {k:{'file_id':'test'}}
+  b.tg=transport
+  for q in ['v480','a192','v480','a192']:await b.run(1,2,v,q)
+  assert calls==[('video',True),('audio',True),('video',False),('audio',False)],calls
+asyncio.run(delivery())

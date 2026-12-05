@@ -1,5 +1,5 @@
 """Public, individually authorized YouTube downloads. No credentials or DRM."""
-import asyncio as a,json,sys,os,signal
+import asyncio as a,json,sys,os,signal,time
 from pathlib import Path
 
 class Unavailable(Exception):pass
@@ -28,14 +28,21 @@ async def invoke(v,args,report=None,timeout=90):
    except ProcessLookupError:pass
    await proc.wait()
 
+metadata={}
 async def info(v):
+ now=time.monotonic()
+ if v in metadata and metadata[v][0]>now:return metadata[v][1]
+
  d=await invoke(v,['--dump-single-json','--skip-download'])
  if not d or d.get('id')!=v or d.get('availability')!='public' or d.get('is_live') or d.get('age_limit') or not d.get('duration'):raise Unavailable()
  formats=[f for f in d['formats'] if not f.get('has_drm') and f.get('protocol')=='https']
  if not any(f.get('acodec') not in (None,'none') for f in formats):raise Unavailable()
  sizes=[min(f['width'],f['height']) for f in formats if f.get('width') and f.get('height') and f.get('vcodec') not in (None,'none')]
  if not sizes:raise Unavailable()
- return float(d['duration']),max(sizes),d['title']
+ result=float(d['duration']),max(sizes),d['title']
+ if len(metadata)>=128:metadata.pop(next(iter(metadata)))
+ metadata[v]=(now+600,result)
+ return result
 
 async def fetch(v,folder,report,q="vmax"):
  try:

@@ -1,0 +1,208 @@
+import asyncio as a, os,json,re,time,secrets,tempfile,shutil
+from pathlib import Path
+from urllib.parse import urlsplit,parse_qs
+from contextlib import asynccontextmanager,suppress
+import httpx
+from fastapi import FastAPI,HTTPException
+from fastapi.responses import FileResponse,RedirectResponse
+
+root=Path(os.getenv('MEDIA_DIR','media'))
+cache=Path('/srv/cache/ultra') if os.getenv('CONTAINER_CACHE') else Path('cache/ultra')
+links={}
+jobs={}
+gate=a.Semaphore(2)
+base=os.getenv('PUBLIC_URL',os.getenv('RENDER_EXTERNAL_URL','https://free-smi-bot.onrender.com')).rstrip('/')
+bot=os.getenv('BOT_NAME','')
+def identify(s):
+ for raw in re.findall(r'(?:https?://)?(?:[\w-]+\.)*(?:youtube\.com|youtu\.be)/[^\s]+',s):
+  u=urlsplit(raw if '://' in raw else 'https://'+raw)
+  parts=u.path.strip('/').split('/')
+  if u.hostname=='youtu.be': v=parts[0]
+  elif u.hostname in ('youtube.com','www.youtube.com','m.youtube.com','music.youtube.com'):
+   v=parse_qs(u.query).get('v',[''])[0] if parts==['watch'] else parts[1] if len(parts)==2 and parts[0] in ('shorts','embed','live') else ''
+  else: continue
+  if re.fullmatch('[A-Za-z0-9_-]{11}',v):return v
+
+async def probe(p):
+ proc=await a.create_subprocess_exec('ffprobe','-v','error','-show_streams','-show_format','-of','json',str(p),stdout=-1)
+ d=json.loads((await proc.communicate())[0])
+ v=next(x for x in d['streams'] if x['codec_type']=='video' and not x['disposition']['attached_pic'])
+ next(x for x in d['streams'] if x['codec_type']=='audio')
+ return float(d['format']['duration']),min(v['width'],v['height']),d['format'].get('tags',{}).get('title',p.stem)
+
+def options(n):
+ return dict([('v'+str(h),label) for h,label in zip([480,720,1080,1440,2160],['480p','720p HD','1080p Full HD','1440p 2K','2160p 4K']) if h<=n]+[('vmax','⭐ Максимум'),*[(f'a{k}',f'MP3 · {k} кбит/с') for k in (128,192,256,320)],('am','M4A'),('ao','Оригинальная дорожка')])
+
+async def convert(p,q,folder,duration,report):
+ if q.startswith('v'):
+  ext='mp4'
+  scale='scale=trunc(iw/2)*2:trunc(ih/2)*2' if q=='vmax' else f"scale='if(gt(iw,ih),-2,{q[1:]})':'if(gt(iw,ih),{q[1:]},-2)'"
+  args=['-map','0:V:0','-map','0:a:0','-vf',scale,'-c:v','libx264','-threads','2','-preset','veryfast','-crf','19','-pix_fmt','yuv420p','-c:a','aac','-b:a','192k','-movflags','+faststart']
+ else:
+  ext,codec=('mka',['copy']) if q=='ao' else ('m4a',['aac','-b:a','256k']) if q=='am' else ('mp3',['libmp3lame','-b:a',q[1:]+'k'])
+  args=['-map','0:a:0','-c:a',*codec]
+ out=folder/(p.stem+'-'+q+'.'+ext)
+ proc=await a.create_subprocess_exec('ffmpeg','-nostdin','-loglevel','error','-progress','pipe:1','-i',str(p),*args,'-map_metadata','-1',str(out),stdout=-1)
+ try:
+  async for line in proc.stdout:
+   if line.startswith(b'out_time_us=') and line[12:].strip().isdigit():
+    await report(min(99,int(int(line[12:])/10000/duration)))
+  if await proc.wait():raise ValueError()
+  return out
+ finally:
+  if proc.returncode is None:
+   with suppress(ProcessLookupError):proc.kill()
+   await proc.wait()
+
+async def tg(method,files=None,**data):
+ r=await client.post('https://api.telegram.org/bot'+os.environ['BOT_TOKEN']+'/'+method,data=data,files=files,timeout=180)
+ r.raise_for_status()
+ return r.json()['result']
+def keys(rows):
+ return json.dumps({'inline_keyboard':[[{'text':t,'callback_data':v} for t,v in row] for row in rows]})
+async def edit(c,m,t,k='{}'):
+ with suppress(Exception):await tg('editMessageText',chat_id=c,message_id=m,text=t,reply_markup=k)
+async def run(c,m,v,q):
+ folder=Path(tempfile.mkdtemp(dir=cache))
+ keep=False
+ stop=keys([[('✖ Отменить','stop')]])
+ last=0
+ async def progress(n):
+  nonlocal last
+  if time.monotonic()-last>=3:
+   last=time.monotonic()
+   await edit(c,m,f'⚙️ Обработка · {n}%',stop)
+ try:
+  await edit(c,m,'В очереди',stop)
+  async with gate:
+   p=root/(v+'.mp4')
+   d,n,_=await probe(p)
+   if q not in options(n):raise ValueError()
+   await progress(0)
+   out=await convert(p,q,folder,d,progress)
+   await edit(c,m,'Обработка 100% · Отправляю…',stop)
+   if out.stat().st_size<49000000:
+    kind={'mp4':'Video','mp3':'Audio','m4a':'Audio'}.get(out.suffix[1:],'Document')
+    with out.open('rb') as f:await tg('send'+kind,files={kind.lower():(out.name,f)},chat_id=c)
+    await edit(c,m,'✅ Готово')
+   else:
+    token=secrets.token_urlsafe(32)
+    links[token]=(time.time()+3600,out)
+    keep=True
+    await tg('sendMessage',chat_id=c,text='🔒 Ссылка действует час. Не пересылайте её.\n'+base+'/f/'+token,disable_web_page_preview='true')
+    await edit(c,m,'✅ Ссылка отправлена')
+ except a.CancelledError:
+  await edit(c,m,'Отменено. Уже переданный файл может прийти.')
+  raise
+ except Exception:await edit(c,m,'Ошибка обработки или отправки. Проверьте исходник и повторите.')
+ finally:
+  if not keep:shutil.rmtree(folder,ignore_errors=True)
+  jobs.pop(c,None)
+
+async def handle(u):
+ cb=u.get('callback_query')
+ msg=cb['message'] if cb else u.get('message',{})
+ if msg.get('chat',{}).get('type')!='private':return
+ c=msg['chat']['id']
+ async def say(t,**kw):return await tg('sendMessage',chat_id=c,text=t,**kw)
+ if cb:await tg('answerCallbackQuery',callback_query_id=cb['id'])
+ if str(c) not in allowed.split(','):return await say(f'Нет доступа. Ваш Telegram ID {c}')
+ s=cb['data'] if cb else msg.get('text','')
+ if s in ('stop','/cancel'):
+  if c in jobs:jobs[c].cancel()
+  else:await say('Нет активной задачи.')
+  return
+ if c in jobs:return await say('Уже идёт обработка. Отмена /cancel')
+ upload=msg.get('video') or msg.get('document')
+ if upload and str(c)==os.environ.get('OWNER_ID'):
+  v=identify(msg.get('caption',''))
+  if not v:return await say('Добавьте ссылку YouTube в подпись к разрешённому MP4.')
+  tmp=root/(v+'.part')
+  try:
+   meta=await tg('getFile',file_id=upload['file_id'])
+   r=await client.get('https://api.telegram.org/file/bot'+os.environ['BOT_TOKEN']+'/'+meta['file_path'],timeout=90)
+   r.raise_for_status()
+   tmp.write_bytes(r.content)
+   await probe(tmp)
+   tmp.replace(root/(v+'.mp4'))
+   s=msg['caption']
+  except Exception:return await say('Не удалось добавить исходник. Проверьте формат и размер.')
+  finally:tmp.unlink(missing_ok=True)
+ if cb:
+  v,q=s.split(':')
+  if not re.fullmatch('[A-Za-z0-9_-]{11}',v):return
+ elif s.startswith('/start yt_') and re.fullmatch('[A-Za-z0-9_-]{11}',s[10:]):v=s[10:]
+ else:v=identify(s)
+ if not v:return await say('Пришлите ссылку YouTube или Shorts из разрешённого каталога. Отмена /cancel')
+ p=root/(v+'.mp4')
+ if not p.is_file():return await say('Для этого ролика нет разрешённого исходника в каталоге.')
+ try:d,n,title=await probe(p)
+ except Exception:return await say('Нужен исправный файл с видео и звуком.')
+ if cb:
+  if q in ('v','a'):
+   return await say('Выберите качество',reply_markup=keys([[(label,v+':'+k)] for k,label in options(n).items() if k.startswith(q)]))
+  if q in options(n):
+   m=await say('Подготовка…')
+   jobs[c]=a.create_task(run(c,m['message_id'],v,q))
+  return
+ url='https://www.youtube.com/watch?v='+v
+ with suppress(Exception):title=(await client.get('https://www.youtube.com/oembed',params={'url':url,'format':'json'},timeout=5)).json()['title']
+ caption=f'🎞 {title[:350]}\n⏱ {int(d)//60}:{int(d)%60:02} · {n}p'
+ with suppress(Exception):await tg('sendPhoto',chat_id=c,photo=f'https://i.ytimg.com/vi/{v}/hqdefault.jpg')
+ await say(caption,reply_markup=keys([[('🎬 Скачать видео',v+':v')],[('🎵 Скачать аудио',v+':a')]]))
+
+def expire():
+ for k,(end,p) in list(links.items()):
+  if end<=time.time():
+   links.pop(k)
+   shutil.rmtree(p.parent,ignore_errors=True)
+async def poll():
+ offset=0
+ while True:
+  expire()
+  try:
+   for u in await tg('getUpdates',offset=offset,timeout=25):
+    try:await handle(u)
+    except Exception:print('Ошибка обработки сообщения',flush=True)
+    offset=u['update_id']+1
+  except Exception:await a.sleep(4)
+@asynccontextmanager
+async def life(app):
+ global client,bot,allowed
+ allowed=os.getenv('USERS') or os.environ['OWNER_ID']
+ root.mkdir(parents=True,exist_ok=True)
+ if not base.startswith('https://') or not allowed:raise RuntimeError('Проверьте настройки')
+ cache.mkdir(parents=True,exist_ok=True)
+ for p in cache.glob('tmp*'):
+  if p.is_dir():shutil.rmtree(p)
+ async with httpx.AsyncClient() as client:
+  try:identity=await tg('getMe')
+  except Exception:raise RuntimeError('Проверьте токен и сеть') from None
+  bot=bot or identity['username']
+  if identity['username'].lower()!=bot.lower():raise RuntimeError('Проверьте BOT_NAME')
+  try:
+   await tg('deleteWebhook',drop_pending_updates='false')
+   await tg('setMyName',name='FREE DOWNLOADER ULTRA')
+   await tg('setMyCommands',commands=json.dumps([dict(command='start',description='Как скачать'),dict(command='cancel',description='Отмена')]))
+  except Exception:raise RuntimeError('Ошибка настройки Telegram') from None
+  task=a.create_task(poll())
+  try:yield
+  finally:
+   tasks=[task,*jobs.values()]
+   for t in tasks:t.cancel()
+   await a.gather(*tasks,return_exceptions=True)
+app=FastAPI(lifespan=life,docs_url=None,redoc_url=None,openapi_url=None)
+@app.get('/')
+@app.get('/health')
+def health():return {'ok':True}
+@app.get('/shortcut')
+def shortcut(url:str):
+ v=identify(url)
+ if not v:raise HTTPException(400)
+ return RedirectResponse(f'https://t.me/{bot}?start=yt_{v}')
+@app.get('/f/{token}')
+async def download(token:str):
+ expire()
+ if token not in links:raise HTTPException(404)
+ p=links[token][1]
+ return FileResponse(p,filename=p.name,headers={'Cache-Control':'private, no-store','Referrer-Policy':'no-referrer'})

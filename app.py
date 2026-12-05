@@ -156,16 +156,20 @@ def expire():
   if end<=time.time():
    links.pop(k)
    shutil.rmtree(p.parent,ignore_errors=True)
+import hmac
+from fastapi import Request
+incoming=a.Queue(128)
+seen={}
+def secret():
+ return hmac.digest(os.environ['BOT_TOKEN'].encode(),b'ultra-hook-v1','sha256').hex()
 async def poll():
- offset=0
  while True:
   expire()
-  try:
-   for u in await tg('getUpdates',offset=offset,timeout=25):
-    try:await handle(u)
-    except Exception:print('Ошибка обработки сообщения',flush=True)
-    offset=u['update_id']+1
-  except Exception:await a.sleep(4)
+  try:u=await a.wait_for(incoming.get(),30)
+  except TimeoutError:continue
+  try:await handle(u)
+  except Exception:print('Ошибка обработки сообщения',flush=True)
+  finally:incoming.task_done()
 @asynccontextmanager
 async def life(app):
  global client,bot,allowed
@@ -181,7 +185,7 @@ async def life(app):
   bot=bot or identity['username']
   if identity['username'].lower()!=bot.lower():raise RuntimeError('Проверьте BOT_NAME')
   try:
-   await tg('deleteWebhook',drop_pending_updates='false')
+   await tg('setWebhook',url=base+'/telegram',secret_token=secret(),allowed_updates=json.dumps(['message','callback_query']))
    await tg('setMyName',name='FREE DOWNLOADER ULTRA')
    await tg('setMyCommands',commands=json.dumps([dict(command='start',description='Как скачать'),dict(command='cancel',description='Отмена')]))
   except Exception:raise RuntimeError('Ошибка настройки Telegram') from None
@@ -194,7 +198,7 @@ async def life(app):
 app=FastAPI(lifespan=life,docs_url=None,redoc_url=None,openapi_url=None)
 @app.get('/')
 @app.get('/health')
-def health():return {'ok':True}
+def health():return {'ok':True,'bot':bot,'version':'ultra-webhook'}
 @app.get('/shortcut')
 def shortcut(url:str):
  v=identify(url)
@@ -206,3 +210,15 @@ async def download(token:str):
  if token not in links:raise HTTPException(404)
  p=links[token][1]
  return FileResponse(p,filename=p.name,headers={'Cache-Control':'private, no-store','Referrer-Policy':'no-referrer'})
+
+@app.post('/telegram')
+async def receive(request:Request):
+ if not hmac.compare_digest(request.headers.get('x-telegram-bot-api-secret-token','').encode(),secret().encode()):raise HTTPException(403)
+ u=await request.json()
+ key=u['update_id']
+ if key not in seen:
+  if incoming.full():raise HTTPException(503)
+  incoming.put_nowait(u)
+  seen[key]=True
+  if len(seen)>2048:seen.pop(next(iter(seen)))
+ return {'ok':True}

@@ -1,3 +1,4 @@
+import source
 import asyncio as a, os,json,re,time,secrets,tempfile,shutil
 from pathlib import Path
 from urllib.parse import urlsplit,parse_qs
@@ -76,6 +77,16 @@ async def run(c,m,v,q):
   await edit(c,m,'В очереди',stop)
   async with gate:
    p=root/(v+'.mp4')
+   if not p.is_file():
+    if not permitted(v):raise source.Unavailable()
+    stamp=0
+    async def downloading(n):
+     nonlocal stamp
+     if time.monotonic()-stamp>=3:
+      stamp=time.monotonic()
+      await edit(c,m,f'Загрузка дорожки · {n}%',stop)
+    await edit(c,m,'Получаю видео с YouTube…',stop)
+    p=await source.fetch(v,folder,downloading)
    d,n,_=await probe(p)
    if q not in options(n):raise ValueError()
    await progress(0)
@@ -94,10 +105,14 @@ async def run(c,m,v,q):
  except a.CancelledError:
   await edit(c,m,'Отменено. Уже переданный файл может прийти.')
   raise
+ except source.Unavailable:await edit(c,m,'YouTube не предоставил доступный файл. Можно отправить свой MP4 с этой ссылкой в подписи.')
  except Exception:await edit(c,m,'Ошибка обработки или отправки. Проверьте исходник и повторите.')
  finally:
   if not keep:shutil.rmtree(folder,ignore_errors=True)
   jobs.pop(c,None)
+
+def permitted(v):
+ return v in os.getenv('AUTHORIZED_YOUTUBE_IDS','').split(',') or (root/(v+'.permission')).is_file()
 
 async def handle(u):
  cb=u.get('callback_query')
@@ -133,11 +148,23 @@ async def handle(u):
   if not re.fullmatch('[A-Za-z0-9_-]{11}',v):return
  elif s.startswith('/start yt_') and re.fullmatch('[A-Za-z0-9_-]{11}',s[10:]):v=s[10:]
  else:v=identify(s)
- if not v:return await say('Пришлите ссылку YouTube или Shorts из разрешённого каталога. Отмена /cancel')
+ if not v:return await say('Пришлите ссылку YouTube или Shorts. Для прямой загрузки нужны разрешения платформы и правообладателя. Отмена /cancel')
+ if not cb and str(c)==os.environ.get('OWNER_ID'):
+  marker=root/(v+'.permission')
+  if s.startswith('/confirm_rights '):marker.touch()
+  if s.startswith('/revoke '):
+   marker.unlink(missing_ok=True)
+   return await say('Локальное подтверждение удалено.')
  p=root/(v+'.mp4')
- if not p.is_file():return await say('Для этого ролика нет разрешённого исходника в каталоге.')
- try:d,n,title=await probe(p)
- except Exception:return await say('Нужен исправный файл с видео и звуком.')
+ if p.is_file():
+  try:d,n,title=await probe(p)
+  except Exception:return await say('Нужен исправный файл с видео и звуком.')
+ elif permitted(v):
+  try:d,n,title=await source.info(v)
+  except Exception:return await say('Не удалось получить доступные дорожки с YouTube. Если это ваш ролик, отправьте MP4 со ссылкой в подписи.')
+ elif str(c)==os.environ.get('OWNER_ID'):
+  return await say('Для скачивания и выдачи файла нужны разрешения YouTube и правообладателя. Если оба разрешения уже есть, подтвердите их для этого видео командой ниже. Публичный доступ сам по себе разрешения не даёт. Можно также прислать разрешённый MP4 со ссылкой в подписи.\n\n/confirm_rights https://youtu.be/'+v)
+ else:return await say('Для этого видео владелец бота ещё не подтвердил права на скачивание.')
  if cb:
   if q in ('v','a'):
    return await say('Выберите качество',reply_markup=keys([[(label,v+':'+k)] for k,label in options(n).items() if k.startswith(q)]))
